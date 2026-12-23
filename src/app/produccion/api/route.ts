@@ -9,44 +9,21 @@ import { PRIVATE_HEADERS, rejectUnauthorized } from '../auth'
 
 export const dynamic = 'force-dynamic'
 
-const BLOB_PATH = 'produccion/paquirri-plan.json'
-const COLLECTIONS = ['invitados', 'mesas', 'escenarios', 'estado', 'postits'] as const
-const ID_RE = /^[A-Za-z0-9_-]{1,64}$/
+const BLOB_PATH = 'produccion/paquirri-tablero.json'
 const MAX_BODY = 512 * 1024
 
-type Collection = (typeof COLLECTIONS)[number]
-type Doc = Record<string, unknown>
-type State = Record<Collection, Record<string, Doc>>
-type Op =
-	| { op: 'set' | 'update'; path: string; data: Doc }
-	| { op: 'delete'; path: string }
+// The whole board is one document. `rev` goes up by one on every save, so
+// a save based on an older version is refused instead of overwriting it.
+type State = { rev: number; estado: string | null }
 
-function emptyState(): State {
-	return { invitados: {}, mesas: {}, escenarios: {}, estado: {}, postits: {} }
-}
-
-function isPlainObject(value: unknown): value is Doc {
-	return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function deepMerge(target: Doc, patch: Doc): Doc {
-	const out: Doc = { ...target }
-	for (const [key, value] of Object.entries(patch)) {
-		out[key] = isPlainObject(value) && isPlainObject(out[key])
-			? deepMerge(out[key] as Doc, value)
-			: value
+function isBoard(estado: unknown): estado is string {
+	if (typeof estado !== 'string') return false
+	try {
+		const plan = JSON.parse(estado)
+		return plan?.v === 2 && Array.isArray(plan.jornadas) && !!plan.gente
+	} catch {
+		return false
 	}
-	return out
-}
-
-function parsePath(path: unknown): [Collection, string] | null {
-	if (typeof path !== 'string') return null
-	const [col, id, extra] = path.split('/')
-	if (extra !== undefined) return null
-	if (!COLLECTIONS.includes(col as Collection) || !ID_RE.test(id ?? '')) {
-		return null
-	}
-	return [col as Collection, id]
 }
 
 async function readState(): Promise<{ state: State; etag?: string }> {
@@ -57,7 +34,7 @@ async function readState(): Promise<{ state: State; etag?: string }> {
 	try {
 		etag = (await head(BLOB_PATH, blobAuth() ?? undefined)).etag
 	} catch (err) {
-		if (err instanceof BlobNotFoundError) return { state: emptyState() }
+		if (err instanceof BlobNotFoundError) return { state: { rev: 0, estado: null } }
 		throw err
 	}
 	const result = await get(BLOB_PATH, {
@@ -65,10 +42,9 @@ async function readState(): Promise<{ state: State; etag?: string }> {
 		useCache: false,
 		...blobAuth(),
 	})
-	if (!result) return { state: emptyState() }
+	if (!result) return { state: { rev: 0, estado: null } }
 	const text = await new Response(result.stream).text()
-	const parsed = JSON.parse(text) as Partial<State>
-	return { state: { ...emptyState(), ...parsed }, etag }
+	return { state: JSON.parse(text) as State, etag }
 }
 
 function json(data: unknown, status = 200) {
@@ -120,44 +96,35 @@ export async function POST(req: Request) {
 	const raw = await req.text()
 	if (raw.length > MAX_BODY) return json({ error: 'Demasiado grande' }, 413)
 
-	let ops: Op[]
+	let rev: number
+	let estado: string
 	try {
-		const body = JSON.parse(raw) as { ops?: unknown }
-		if (!Array.isArray(body.ops) || body.ops.length === 0) throw new Error()
-		ops = body.ops as Op[]
-		for (const op of ops) {
-			if (!parsePath(op.path)) throw new Error()
-			if (op.op === 'delete') continue
-			if ((op.op !== 'set' && op.op !== 'update') || !isPlainObject(op.data)) {
-				throw new Error()
-			}
-		}
+		const body = JSON.parse(raw) as { rev?: unknown; estado?: unknown }
+		if (!Number.isInteger(body.rev) || !isBoard(body.estado)) throw new Error()
+		rev = body.rev as number
+		estado = body.estado
 	} catch {
 		return json({ error: 'Datos inválidos' }, 400)
 	}
 
-	// Read, apply and write back conditionally on the ETag we read, so two
-	// people saving at the same time never overwrite each other.
+	// Write back conditionally on the ETag we read, so two people saving at
+	// the same time never overwrite each other.
 	for (let attempt = 0; attempt < 5; attempt++) {
 		const { state, etag } = await readState()
-		for (const op of ops) {
-			const [col, id] = parsePath(op.path)!
-			if (op.op === 'delete') delete state[col][id]
-			else if (op.op === 'set') state[col][id] = op.data
-			else state[col][id] = deepMerge(state[col][id] ?? {}, op.data)
-		}
+		if (state.rev !== rev) return json(state, 409)
 
+		const next: State = { rev: rev + 1, estado }
 		try {
-			await put(BLOB_PATH, JSON.stringify(state), {
+			await put(BLOB_PATH, JSON.stringify(next), {
 				access: 'private',
 				contentType: 'application/json',
 				addRandomSuffix: false,
-				allowOverwrite: true,
+				allowOverwrite: Boolean(etag),
 				cacheControlMaxAge: 60,
 				...blobAuth(),
 				...(etag ? { ifMatch: etag } : {}),
 			})
-			return json(state)
+			return json({ rev: next.rev })
 		} catch (err) {
 			if (err instanceof BlobPreconditionFailedError) continue
 			console.error('[PRODUCCION_SAVE_ERROR]', err)
@@ -165,5 +132,5 @@ export async function POST(req: Request) {
 		}
 	}
 
-	return json({ error: 'Conflicto al guardar, inténtalo de nuevo' }, 409)
+	return json({ error: 'Conflicto al guardar, inténtalo de nuevo' }, 503)
 }
